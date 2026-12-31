@@ -1,0 +1,206 @@
+# Example Kubernetes deployment for local-photo. Adjust storage classes,
+# hostnames, the archive bucket and the OIDC settings to your environment.
+#
+# Front doors:
+#   photo.example.com      -> Service local-photo, port 8080 (web UI). MUST be
+#                             behind your SSO gate (e.g. oauth2-proxy via Istio
+#                             ext_authz), which injects X-Auth-Request-User.
+#   photo-api.example.com  -> Service local-photo, port 8081 (CLI API). NOT
+#                             behind the SSO gate: the server verifies OIDC
+#                             bearer tokens itself.
+# Port 9090 (/metrics, /healthz) is for in-cluster scraping/probes only.
+#
+# Because the web listener trusts X-Auth-Request-User, nothing but the SSO
+# gate may be able to reach port 8080: restrict ingress with a NetworkPolicy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: local-photo
+---
+# PostgreSQL via CloudNativePG, with base backups + WAL archiving to an S3
+# bucket (point-in-time recovery). Secret s3-backup-creds holds
+# ACCESS_KEY_ID / ACCESS_SECRET_KEY.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: database
+  namespace: local-photo
+spec:
+  instances: 1
+  backup:
+    barmanObjectStore:
+      destinationPath: s3://my-backup-bucket/local-photo-postgres/
+      endpointURL: https://s3.example.com
+      s3Credentials:
+        accessKeyId:
+          name: s3-backup-creds
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: s3-backup-creds
+          key: ACCESS_SECRET_KEY
+      data:
+        compression: gzip
+      wal:
+        compression: gzip
+    retentionPolicy: "30d"
+  storage:
+    size: 10Gi
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: local-photo-postgres-daily-backup
+  namespace: local-photo
+spec:
+  schedule: "0 0 3 * * *" # CNPG cron has a leading seconds field
+  backupOwnerReference: self
+  cluster:
+    name: database
+  immediate: true
+---
+# The local cache (content-addressed blobs), upload staging, thumbnails and
+# the symlinked processed view all live on this volume. The archive bucket
+# is the durable copy; the cache can be rebuilt from it.
+kind: PersistentVolumeClaim
+apiVersion: v1
+metadata:
+  name: data-volume
+  namespace: local-photo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Ti
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: local-photo
+  namespace: local-photo
+  labels:
+    app: local-photo
+spec:
+  replicas: 1 # single writer: the cache volume is ReadWriteOnce
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: local-photo
+  template:
+    metadata:
+      labels:
+        app: local-photo
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: local-photo
+          # Check packages in github for the latest version
+          image: ghcr.io/nathanamorin/local-photo:<latest release tag here>
+          env:
+            - name: DB_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: database-app
+                  key: uri
+            - name: LOCAL_PHOTO_DB_DSN
+              value: "$(DB_DSN)?sslmode=disable"
+            - name: LOCAL_PHOTO_ARCHIVE_ENDPOINT
+              value: s3.example.com
+            - name: LOCAL_PHOTO_ARCHIVE_BUCKET
+              value: my-photo-archive
+            - name: LOCAL_PHOTO_ARCHIVE_PREFIX
+              value: local-photo/archive
+            - name: LOCAL_PHOTO_ARCHIVE_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: archive-creds
+                  key: ACCESS_KEY_ID
+            - name: LOCAL_PHOTO_ARCHIVE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: archive-creds
+                  key: ACCESS_SECRET_KEY
+            - name: LOCAL_PHOTO_OIDC_ISSUER
+              value: https://id.example.com
+            # Register this URL as an API/resource in your IdP; tokens must
+            # carry it as their audience.
+            - name: LOCAL_PHOTO_OIDC_RESOURCE
+              value: https://photo-api.example.com
+            # Public (PKCE) OIDC client for the CLI; callback URL
+            # http://127.0.0.1:38751/callback.
+            - name: LOCAL_PHOTO_OIDC_CLIENT_ID
+              value: <cli client id>
+          ports:
+            - name: web
+              containerPort: 8080
+            - name: api
+              containerPort: 8081
+            - name: metrics
+              containerPort: 9090
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 30
+            failureThreshold: 6
+          volumeMounts:
+            - name: data-volume
+              mountPath: /data
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: data-volume
+          persistentVolumeClaim:
+            claimName: data-volume
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: local-photo
+  namespace: local-photo
+  labels:
+    app: local-photo
+spec:
+  selector:
+    app: local-photo
+  ports:
+    - name: web
+      port: 8080
+      targetPort: web
+    - name: api
+      port: 8081
+      targetPort: api
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: local-photo
+  namespace: local-photo
+  labels:
+    app: local-photo
+spec:
+  selector:
+    matchLabels:
+      app: local-photo
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 60s

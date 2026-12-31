@@ -1,0 +1,8 @@
+.DS_Store
+.idea/
+.vscode/
+.data/
+.air/
+/local-photo
+/local-photo-server
+/dist/

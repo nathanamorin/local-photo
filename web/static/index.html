@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>local-photo</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/">local-photo</a>
+    <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+    <div class="top-right">
+      <a href="#/status" class="link">Status</a>
+      <span class="user" id="user"></span>
+    </div>
+  </header>
+  <main id="main" aria-live="polite"></main>
+  <dialog id="viewer" aria-label="Photo viewer">
+    <div class="viewer-bar">
+      <span id="viewer-title"></span>
+      <span class="spacer"></span>
+      <a id="viewer-download" class="btn">Download</a>
+      <button id="viewer-close" class="btn" type="button">Close</button>
+    </div>
+    <div class="viewer-body"><img id="viewer-img" alt=""></div>
+    <div class="viewer-meta" id="viewer-meta"></div>
+  </dialog>
+</body>
+</html>

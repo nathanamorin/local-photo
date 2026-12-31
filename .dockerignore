@@ -1,0 +1,8 @@
+.git/
+.github/
+.data/
+.air/
+dist/
+deployment/
+docs/
+*.md
